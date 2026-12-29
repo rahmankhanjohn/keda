@@ -45,6 +45,8 @@ const (
 	rabbitModeDeliverGetRate               = "DeliverGetRate"
 	rabbitModePublishedToDeliveredRatio    = "PublishedToDeliveredRatio"
 	rabbitModeExpectedQueueConsumptionTime = "ExpectedQueueConsumptionTime"
+	rabbitModeConsumerDepth                = "ConsumerDepth"
+	defaultRabbitMQConsumerActivation      = 2
 	defaultRabbitMQQueueLength             = 20
 	rabbitMetricType                       = "External"
 	rabbitRootVhostPath                    = "/%2F"
@@ -241,12 +243,14 @@ func (r *rabbitMQMetadata) validateTrigger() error {
 			rabbitModeDeliverGetRate,
 			rabbitModePublishedToDeliveredRatio,
 			rabbitModeExpectedQueueConsumptionTime,
+			rabbitModeConsumerDepth,
 		},
 		"httpOnly": {
 			rabbitModeMessageRate,
 			rabbitModeDeliverGetRate,
 			rabbitModePublishedToDeliveredRatio,
 			rabbitModeExpectedQueueConsumptionTime,
+			rabbitModeConsumerDepth,
 		},
 	}
 
@@ -277,12 +281,13 @@ func (r *rabbitMQMetadata) validateTrigger() error {
 	}
 
 	if !slices.Contains(modes["all"], r.Mode) {
-		return fmt.Errorf("trigger mode %s must be one of %s, %s, %s, %s or %s", r.Mode,
+		return fmt.Errorf("trigger mode %s must be one of %s, %s, %s, %s, %s or %s", r.Mode,
 			rabbitModeQueueLength,
 			rabbitModeMessageRate,
 			rabbitModeDeliverGetRate,
 			rabbitModePublishedToDeliveredRatio,
-			rabbitModeExpectedQueueConsumptionTime)
+			rabbitModeExpectedQueueConsumptionTime,
+			rabbitModeConsumerDepth)
 	}
 
 	if slices.Contains(modes["httpOnly"], r.Mode) && r.Protocol != httpProtocol {
@@ -302,6 +307,7 @@ type queueInfo struct {
 	MessagesUnacknowledged int         `json:"messages_unacknowledged"`
 	MessageStat            messageStat `json:"message_stats"`
 	Name                   string      `json:"name"`
+	Consumers              int         `json:"consumers"`
 }
 
 type regexQueueInfo struct {
@@ -552,27 +558,27 @@ func (s *rabbitMQScaler) createOAuth2HTTPClient(timeout time.Duration, meta *rab
 	return oauth2Client, nil
 }
 
-func (s *rabbitMQScaler) getQueueStatus(ctx context.Context) (int64, float64, float64, error) {
+func (s *rabbitMQScaler) getQueueStatus(ctx context.Context) (int64, float64, float64, int64, error) {
 	if s.metadata.Protocol == httpProtocol {
 		info, err := s.getQueueInfoViaHTTP(ctx)
 		if err != nil {
-			return -1, -1, -1, err
+			return -1, -1, -1, -1, err
 		}
 
 		if s.metadata.ExcludeUnacknowledged {
 			// messages count includes only ready
-			return int64(info.MessagesReady), info.MessageStat.PublishDetail.Rate, info.MessageStat.DeliverGetDetail.Rate, nil
+			return int64(info.MessagesReady), info.MessageStat.PublishDetail.Rate, info.MessageStat.DeliverGetDetail.Rate, int64(info.Consumers), nil
 		}
 		// messages count includes count of ready and unack-ed
-		return int64(info.Messages), info.MessageStat.PublishDetail.Rate, info.MessageStat.DeliverGetDetail.Rate, nil
+		return int64(info.Messages), info.MessageStat.PublishDetail.Rate, info.MessageStat.DeliverGetDetail.Rate, int64(info.Consumers), nil
 	}
 
 	// QueueDeclarePassive assumes that the queue exists and fails if it doesn't.
 	items, err := s.channel.QueueDeclarePassive(s.metadata.QueueName, false, false, false, false, amqp.Table{})
 	if err != nil {
-		return -1, -1, -1, err
+		return -1, -1, -1, -1, err
 	}
-	return int64(items.Messages), 0, 0, nil
+	return int64(items.Messages), 0, 0, int64(items.Consumers), nil
 }
 
 func getJSON(ctx context.Context, s *rabbitMQScaler, url string) (queueInfo, error) {
@@ -699,7 +705,7 @@ func (s *rabbitMQScaler) GetMetricSpecForScaling(context.Context) []v2.MetricSpe
 
 // GetMetricsAndActivity returns value for a supported metric and an error if there is a problem getting the metric
 func (s *rabbitMQScaler) GetMetricsAndActivity(ctx context.Context, metricName string) ([]external_metrics.ExternalMetricValue, bool, error) {
-	messages, publishRate, deliverGetRate, err := s.getQueueStatus(ctx)
+	messages, publishRate, deliverGetRate, consumers, err := s.getQueueStatus(ctx)
 	if err != nil {
 		return []external_metrics.ExternalMetricValue{}, false, s.anonymizeRabbitMQError(err)
 	}
@@ -738,6 +744,9 @@ func (s *rabbitMQScaler) GetMetricsAndActivity(ctx context.Context, metricName s
 		}
 		metric = GenerateMetricInMili(metricName, eta)
 		isActive = (eta > s.metadata.ActivationValue) || (deliverGetRate == 0 && messages > 0)
+	case rabbitModeConsumerDepth:
+		metric = GenerateMetricInMili(metricName, float64(consumers))
+		isActive = float64(consumers) > s.metadata.ActivationValue
 	}
 
 	return []external_metrics.ExternalMetricValue{metric}, isActive, nil
